@@ -447,7 +447,15 @@ def count_words(text):
 def count_sentences(text):
     parts = [p for p in re.split(r"(?<=[.!?])\s+", (text or "").strip()) if p.strip()]
     return len(parts)
-
+def count_words_lang(text, lang):
+    """Nombre de « mots » selon la langue (le chinois n'a pas d'espaces)."""
+    if str(lang).upper() in ("ZH", "JA", "KO"):
+        try:
+            import jieba
+            return len([w for w in jieba.lcut(text) if re.search(r"\w", w)])
+        except Exception:
+            return len(re.findall(r"[\u4e00-\u9fff]", text))  # repli : 1 caractère = 1 mot
+    return len(text.split())
 def guess_language(text):
     """Heuristique simple FR / EN fondée sur des mots-outils (indicative)."""
     words = re.findall(r"[a-zàâçéèêëîïôûùüÿœ']+", (text or "").lower())
@@ -2010,16 +2018,26 @@ def chat_generate(messages, engine, max_new_tokens, temperature, seed=None, oper
 def continuation_generate(prompt, engine, params, seed, operation="generate"):
     """Section 2 : continuation de texte. Local = GPT-2 (notebook) ; Groq = adaptation par un modèle de chat."""
     if engine != "groq":
-        return local_generate(prompt, engine, params["max_new_tokens"], params["temperature"], params["top_k"],
-                              params["top_p"], params["repetition_penalty"], params["no_repeat_ngram_size"],
-                              seed=seed, operation=operation, step=G5_STEP)
+        text, rep = local_generate(prompt, engine, params["max_new_tokens"], params["temperature"], params["top_k"],
+                                   params["top_p"], params["repetition_penalty"], params["no_repeat_ngram_size"],
+                                   seed=seed, operation=operation, step=G5_STEP)
+        rep["valid"] = bool(text.strip())
+        return text, rep
     messages = [{"role": "system", "content": "Continue the user's text. Output only the continuation, no comments."},
                 {"role": "user", "content": prompt}]
-    text, usage, duration, _ = groq_chat(messages, text_model(), params["temperature"], params["max_new_tokens"],
-                                         top_p=params["top_p"], seed=seed, operation=operation, step=G5_STEP)
+    margin = 300  # tokens de raisonnement masqués des modèles gpt-oss
+    text, usage, duration, finish = groq_chat(messages, text_model(), params["temperature"],
+                                              params["max_new_tokens"] + margin, top_p=params["top_p"],
+                                              seed=seed, operation=operation, step=G5_STEP)
+    valid = bool(text.strip()) and not text.startswith("⚠️")
+    if valid:  # on tronque à max_new_tokens pour que la comparaison de longueur soit équitable
+        enc = get_tokenizer("cl100k_base")
+        text = enc.decode(enc.encode(text)[: int(params["max_new_tokens"])])
+    else:
+        text = ""
     return text, {"n_prompt": getattr(usage, "prompt_tokens", 0), "n_generated": getattr(usage, "completion_tokens", 0),
-                  "duration_s": duration, "warning": None}
-
+                  "duration_s": duration, "warning": None if valid else "Réponse vide : limite de tokens atteinte.",
+                  "valid": valid}
 def engine_badge(engine):
     return B_GROQ if engine == "groq" else B_LOCAL
 
@@ -2194,9 +2212,11 @@ with tab5:
                     for _, r in nonempty_rows(ex1_df, "Phrase").iterrows():
                         s = str(r["Phrase"])
                         n_tok = len(encode(s))
-                        rows.append({"langue": r["Langue"], "tokenizer": name, "mots": len(s.split()),
+                        n_words = count_words_lang(s, r["Langue"])
+                        rows.append({"langue": r["Langue"], "tokenizer": name, "mots": n_words,
                                      "caractères": len(s), "n_tokens": n_tok,
-                                     "tokens/mot": round(n_tok / max(1, len(s.split())), 2)})
+                                     "tokens/mot": round(n_tok / max(1, n_words), 2),
+                                     "tokens/caractère": round(n_tok / max(1, len(s)), 2)})
                 except Exception as exc:
                     st.error(f"Tokenizer {name} indisponible : {exc}")
             st.session_state["g5_ex1_results"] = rows
@@ -2207,13 +2227,21 @@ with tab5:
                                   for k, v in st.session_state.get("g5_ex1_vocab", {}).items()))
             st.dataframe(res, hide_index=True, width="stretch")
             st.markdown("**Barplot comparatif (TODO 1.2)**")
-            st.bar_chart(res.pivot_table(index="langue", columns="tokenizer", values="n_tokens"), stack=False,
-                         y_label="Nombre de tokens")
+            import altair as alt
+            order = list(dict.fromkeys(res["langue"]))
+            bar = alt.Chart(res).mark_bar().encode(
+                x=alt.X("langue:N", sort=order, title=None),
+                xOffset="tokenizer:N",
+                y=alt.Y("n_tokens:Q", title="Nombre de tokens"),
+                color="tokenizer:N",
+                tooltip=["langue", "tokenizer", "n_tokens"])
+            st.altair_chart(bar, width="stretch")
             gpt2_rows = res[res["tokenizer"] == "gpt2"]
             if len(gpt2_rows):
                 st.markdown("**Ratio tokens/mots avec gpt2 (TODO 1.3)**")
-                st.dataframe(gpt2_rows[["langue", "mots", "n_tokens", "tokens/mot"]], hide_index=True)
-            st.caption("Attention : en chinois, `split()` ne sépare pas les mots — le ratio tokens/mot y est trompeur.")
+                st.dataframe(gpt2_rows[["langue", "mots", "caractères", "n_tokens", "tokens/mot", "tokens/caractère"]],
+                             hide_index=True)
+                st.caption("Chinois : « mots » est estimé avec jieba ; préférez tokens/caractère pour comparer les langues.")
         text_box("g5_ex1_q", "Quelle langue coûte le plus cher à traiter par un modèle anglophone ? Pourquoi ? "
                              "Qu'en déduisez-vous sur le français ?", height=90)
         ohtl_form("g5_ex1")
@@ -2304,7 +2332,7 @@ with tab5:
         if not is_local:
             st.caption("Avec Groq, l'offre gratuite limite le nombre de requêtes par minute : gardez peu de seeds.")
         if st.button("▶️ Lancer la grille (TODO 2.1-2.3)", key="b_g2_grid", type="primary"):
-            rows = []
+            rows, skipped = [], 0
             bar = st.progress(0.0, text="Grille en cours…")
             try:
                 total, done = 9 * n_seeds, 0
@@ -2313,20 +2341,28 @@ with tab5:
                         for seed in range(n_seeds):
                             gp = dict(max_new_tokens=mnt_ex2, temperature=temp, top_k=0, top_p=p,
                                       repetition_penalty=1.0, no_repeat_ngram_size=0)
-                            text, _ = continuation_generate(prompt_ex2, engine2, gp, seed, operation="grid")
-                            rows.append({"temperature": temp, "top_p": p, "seed": seed,
-                                         "distinct2": round(distinct_n(text, 2), 3), "texte": text})
+                            text, rep = continuation_generate(prompt_ex2, engine2, gp, seed, operation="grid")
                             done += 1
+                            if rep.get("valid", True) and count_words(text) >= 2:
+                                rows.append({"temperature": temp, "top_p": p, "seed": seed,
+                                             "distinct2": round(distinct_n(text, 2), 3), "texte": text})
+                            else:
+                                skipped += 1
                             bar.progress(done / total, text=f"{done}/{total} générations")
             except Exception as exc:
                 st.error(f"Grille interrompue : {exc}")
             st.session_state["g5_ex2_results"] = rows
             st.session_state["g5_ex2_engine"] = engine2
+            st.session_state["g5_ex2_skipped"] = skipped
+            if not rows:
+                st.error("Toutes les générations sont vides : augmentez max_new_tokens ou changez de moteur.")
         if st.session_state.get("g5_ex2_results"):
             res2 = pd.DataFrame(st.session_state["g5_ex2_results"])
             mean2 = res2.groupby(["temperature", "top_p"], as_index=False)["distinct2"].mean().round(3)
             st.caption(f"Moteur utilisé : {st.session_state.get('g5_ex2_engine')} · "
                        f"{res2['seed'].nunique()} seed(s) par cellule")
+            if st.session_state.get("g5_ex2_skipped"):
+                st.warning(f"{st.session_state['g5_ex2_skipped']} génération(s) vide(s) ignorée(s) (non comptées dans distinct-2).")
             import altair as alt
             heat = alt.Chart(mean2).mark_rect().encode(
                 x=alt.X("top_p:O", title="top_p"), y=alt.Y("temperature:O", title="temperature"),

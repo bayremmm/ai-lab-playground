@@ -12,3 +12,4 @@ pypdf>=4.0                     # extraction du texte des PDF (étape 6)
 gTTS>=2.5                      # synthèse vocale sans clé (étapes 3 et 5)
 sentencepiece>=0.2             # requis uniquement par l'option MarianMT locale (étape 5)
 pillow
+jieba
